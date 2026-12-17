@@ -13,6 +13,7 @@ to skip). 73 agent types are built in, serving Claude Code, Codex, Pi, DSH, Kimi
 ZCode, Trae, Copilot, Antigravity, Cursor, Cline/Roo/Kilo, OpenCode, Windsurf and the rest.
 
 Everything is done by `scripts/skillkit.py` (Python 3.8+, stdlib only).
+On Windows, prefer invoking `<skill>/scripts/skillkit.cmd` (auto-discovers bare-metal Python, Conda envs, venv/uv/pyenv, and skips Windows Store stubs; override with `SKILLKIT_PYTHON`).
 If it has been installed on PATH as `skillkit`, the examples below can drop the
 `python3 <skill>/scripts/` prefix (e.g. `skillkit doctor`); use the full path otherwise.
 

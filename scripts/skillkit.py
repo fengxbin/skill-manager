@@ -187,6 +187,13 @@ INLINE_PLACEHOLDER_PREFIXES = (
 )
 SECRET_FILE_HINTS = (".env", ".credentials", "auth.json", "id_rsa", "id_ed25519", ".pem", ".pfx", ".npmrc", ".pypirc")
 SECRET_FILE_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".md")
+SECRET_SCAN_SKIP_EXTS = {
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tif", ".tiff",
+    ".wav", ".mp3", ".mp4", ".mov", ".webm", ".ogg", ".flac", ".m4a", ".avi",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".pptx", ".docx", ".xlsx", ".pyc", ".pyo", ".so", ".dll", ".exe", ".bin", ".wasm",
+}
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -600,8 +607,54 @@ def is_skill_dir(p):
         return False
 
 
+def _parse_git_source(src):
+    """Parse a git URL, supporting GitHub/GitLab tree subdirectory URLs.
+
+    Examples:
+      https://github.com/owner/repo/tree/main/path/to/skill
+      https://gitlab.com/owner/repo/-/tree/main/path/to/skill
+
+    Returns (clone_url, ref_or_None, subpath_or_None).
+    """
+    raw = src.strip()
+    m = re.match(r"^(https?://github\.com/[^/]+/[^/]+)/tree/([^/]+)/(.+?)/?$", raw)
+    if m:
+        return m.group(1) + ".git", m.group(2), m.group(3).strip("/")
+    m = re.match(r"^(https?://gitlab\.com/.+?)/-/tree/([^/]+)/(.+?)/?$", raw)
+    if m:
+        return m.group(1) + ".git", m.group(2), m.group(3).strip("/")
+    return raw, None, None
+
+
+def _clone_git_source(src, dest_dir):
+    """Clone `src` (including GitHub/GitLab tree subpath URLs) into `dest_dir`.
+
+    Returns (rc, out, err, search_root).
+    """
+    clone_url, ref, subpath = _parse_git_source(src)
+    if ref:
+        rc, out, err = sh(["git", "clone", "--depth", "1", "--branch", ref, clone_url, str(dest_dir)])
+        if rc != 0:
+            # Fallback if ref is a commit SHA or non-branch ref
+            rc, out, err = sh(["git", "clone", "--depth", "1", clone_url, str(dest_dir)])
+    else:
+        rc, out, err = sh(["git", "clone", "--depth", "1", clone_url, str(dest_dir)])
+    if rc != 0:
+        return rc, out, err, dest_dir
+    search_root = Path(dest_dir)
+    if subpath:
+        cand = (search_root / subpath).resolve()
+        if not path_within(cand, search_root.resolve()) or not cand.is_dir():
+            return 1, "", "subpath not found in cloned repo: %s" % subpath, search_root
+        search_root = cand
+    return 0, out, err, search_root
+
+
 def _repo_name_from_url(url):
-    cleaned = url.strip().rstrip("/")
+    cleaned, _, subpath = _parse_git_source(url)
+    if subpath:
+        return Path(subpath).name or "skill"
+    cleaned = cleaned.strip().rstrip("/")
     cleaned = re.sub(r"[?#].*$", "", cleaned)
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
@@ -659,10 +712,15 @@ def scan_secrets(repo):
                 if _is_secret_filename(name):
                     findings.append({"file": str(fp), "rel": rel, "reason": "possible secret file"})
                     continue
+                if os.path.splitext(name)[1].lower() in SECRET_SCAN_SKIP_EXTS:
+                    continue
                 try:
                     if fp.stat().st_size > 512 * 1024:
                         continue
-                    text = fp.read_text(encoding="utf-8", errors="ignore")
+                    raw = fp.read_bytes()
+                    if b"\x00" in raw[:4096]:
+                        continue
+                    text = raw.decode("utf-8", errors="ignore")
                 except OSError:
                     continue
                 matched = False
@@ -2358,6 +2416,7 @@ def cmd_status(ctx):
     info = {
         "repo": str(repo),
         "repo_source": ctx.repo_source,
+        "python": sys.executable,
         "auto_push": bool(ctx.config.get("auto_push", True)),
         "git": {
             "is_repo": git_is_repo(repo),
@@ -2373,6 +2432,7 @@ def cmd_status(ctx):
     }
     text = [
         "repo      : %s   [%s]" % (info["repo"], info.get("repo_source", "?")),
+        "python    : %s" % info["python"],
         "git       : %s%s%s" % ("ok" if info["git"]["is_repo"] else "NOT A REPO",
                                 " (dirty)" if info["git"]["dirty"] else "",
                                 "" if info["git"]["remote"] else " (no remote)"),
@@ -2519,10 +2579,10 @@ def cmd_add(ctx):
         if is_url:
             tmp = Path(tempfile.mkdtemp(prefix="skillkit-clone-"))
             ctx.log("cloning %s" % src)
-            rc, out, err = sh(["git", "clone", "--depth", "1", src, str(tmp)])
+            rc, out, err, search_root = _clone_git_source(src, tmp)
             if rc != 0:
                 die("git clone failed: %s" % (err or out))
-            candidates = _discover_skills_in_tree(tmp)
+            candidates = _discover_skills_in_tree(search_root)
             if not candidates:
                 die("no SKILL.md found in %s" % src)
             if len(candidates) > 1:
@@ -2663,13 +2723,13 @@ def cmd_update(ctx):
         staging = None
         try:
             tmp = Path(tempfile.mkdtemp(prefix="skillkit-upd-"))
-            rc, out, err = sh(["git", "clone", "--depth", "1", url, str(tmp)])
+            rc, out, err, search_root = _clone_git_source(url, tmp)
             if rc != 0:
                 msg = err or out
                 ctx.log("  ! clone failed: %s" % msg)
                 failed.append({"name": name, "reason": msg})
                 continue
-            cands = _discover_skills_in_tree(tmp)
+            cands = _discover_skills_in_tree(search_root)
             if not cands:
                 ctx.log("  ! no SKILL.md upstream")
                 failed.append({"name": name, "reason": "no SKILL.md upstream"})

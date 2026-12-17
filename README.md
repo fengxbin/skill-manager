@@ -57,9 +57,9 @@ python3 ~/skill-manager/scripts/skillkit.py install --apply
 ```
 
 ```powershell
-# Windows（PowerShell，无需管理员权限）
+# Windows（PowerShell，无需管理员权限；skillkit.cmd 会自动查找裸机 / Conda / 虚拟环境 Python，跳过商店占位符）
 git clone https://github.com/fengxbin/skill-manager.git "$env:USERPROFILE\skill-manager"
-python "$env:USERPROFILE\skill-manager\scripts\skillkit.py" install --apply
+& "$env:USERPROFILE\skill-manager\scripts\skillkit.cmd" install --apply
 ```
 
 ```bash

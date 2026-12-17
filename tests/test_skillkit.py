@@ -566,6 +566,39 @@ class SkillkitTest(unittest.TestCase):
         rm_res = json.loads(self.run_cli("targets", "--remove", "my-custom", "--json").stdout)
         self.assertEqual(rm_res["removed"], "my-custom")
 
+    def test_parse_git_source_subpath_and_secret_scan_skips_assets(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("skillkit_mod", str(SKILLKIT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        clone_url, ref, subpath = mod._parse_git_source(
+            "https://github.com/cursor/plugins/tree/main/harness/pstack/claude-code/skills/in-your-own-words"
+        )
+        self.assertEqual(clone_url, "https://github.com/cursor/plugins.git")
+        self.assertEqual(ref, "main")
+        self.assertEqual(subpath, "harness/pstack/claude-code/skills/in-your-own-words")
+        self.assertEqual(
+            mod._repo_name_from_url(
+                "https://github.com/cursor/plugins/tree/main/harness/pstack/claude-code/skills/in-your-own-words"
+            ),
+            "in-your-own-words",
+        )
+
+        # Asset extensions (.svg/.png/.wav) and binary files are skipped by scan_secrets,
+        # while text/config files with real secrets are still caught.
+        repo = self.home / "skills-repo"
+        sk = make_skill(repo / "skills" / "asset-test", "asset-test", body="ok")
+        fake_pat = "ghp_" + "1" * 36
+        (sk / "icon.svg").write_text("<svg>" + fake_pat + "</svg>", encoding="utf-8")
+        (sk / "blob.dat").write_bytes(b"\x00\x01" + fake_pat.encode("ascii"))
+        self.assertEqual(mod.scan_secrets(repo), [])
+
+        (sk / "leak.py").write_text("TOKEN = '" + fake_pat + "'\n", encoding="utf-8")
+        findings = mod.scan_secrets(repo)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["reason"], "GitHub PAT")
+
 
 if __name__ == "__main__":
     unittest.main()

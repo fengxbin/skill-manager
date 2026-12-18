@@ -79,6 +79,18 @@ python3 scripts/skillkit.py link --mode copy     --apply   # 最后手段，会�
 脚本统一 `encoding="utf-8", errors="replace"` 解码，并且**以"链接是否可解析"为准**，
 不看命令输出文本。
 
+**Windows 下 Antigravity 敲 `/` 不显示技能（或其他 Agent 跳过 NTFS Junction）**
+
+Go/Node 部分目录遍历器在 Windows 上把 NTFS Junction 视为特殊重解析点（`fs.ModeIrregular`）而静默跳过：
+
+- **Google Antigravity**：`skillkit` 会在 `init` / `add` / `link` / `restore` / `doctor --fix` 时**自动同步 `~/.gemini/config/skills.json`**，直接注册 `~/skills-repo/skills`（及分类子目录），零复制即可被 Antigravity 发现并在 `/` 菜单中显示。
+- **其他如果遇到不认 Junction 的小众工具**：可仅对该工具降级为复制模式：
+  `skillkit.cmd link --to <agent_id> --mode copy --apply`
+
+**Windows 下 `python` 指向微软商店空占位符 / 使用 Conda 环境**
+
+直接用 `scripts\skillkit.cmd` 代替 `python scripts\skillkit.py`：`skillkit.cmd` 会自动跳过 `Microsoft\WindowsApps` 占位符，依次查找 `SKILLKIT_PYTHON`、已激活的 venv/Conda、`py -3`、裸机安装、Conda 环境（`~/.conda/environments.txt` 与常见目录）、`uv`/`pyenv`/`scoop` 以及 `PATH` 上的真实 Python 3.8+。
+
 ## WSL
 
 **能不能从 WSL 管 Windows 侧的目录？**

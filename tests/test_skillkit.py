@@ -599,6 +599,45 @@ class SkillkitTest(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["reason"], "GitHub PAT")
 
+    def test_antigravity_skills_json_manifest_sync_and_doctor(self):
+        ag_cfg = self.home / ".gemini" / "config"
+        (ag_cfg / "skills").mkdir(parents=True)
+        # Seed a user custom entry to verify skillkit preserves it untouched
+        manifest = ag_cfg / "skills.json"
+        manifest.write_text(json.dumps({"entries": [{"path": "~/my-custom-skills"}]}), encoding="utf-8")
+
+        make_skill(self.home / ".claude" / "skills" / "alpha", "alpha", body="a")
+        self.run_cli("init", "--apply")
+
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        paths = [e["path"] for e in data["entries"]]
+        self.assertIn("~/my-custom-skills", paths)
+        self.assertIn("~/skills-repo/skills", paths)
+
+        # Adding a categorized skill also registers its category parent dir
+        cat_src = self.tmp / "cat-src" / "beta"
+        make_skill(cat_src, "beta", body="b")
+        self.run_cli("add", str(cat_src), "--category", "backend", "--apply")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        paths = [e["path"] for e in data["entries"]]
+        self.assertIn("~/skills-repo/skills/backend", paths)
+
+        # Removing skills.json is caught by doctor and repaired by doctor --fix --apply
+        os.unlink(str(manifest))
+        doc_bad = json.loads(self.run_cli("doctor", "--json").stdout)
+        if os.name == "nt":
+            self.assertFalse(doc_bad["ok"])
+            self.assertTrue(any("skills.json" in p for p in doc_bad["problems"]), doc_bad["problems"])
+        else:
+            self.assertTrue(any("skills.json" in w for w in doc_bad["warnings"]), doc_bad["warnings"])
+
+        doc_fixed = json.loads(self.run_cli("doctor", "--fix", "--apply", "--json").stdout)
+        self.assertTrue(doc_fixed["ok"], doc_fixed)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        paths = [e["path"] for e in data["entries"]]
+        self.assertIn("~/skills-repo/skills", paths)
+        self.assertIn("~/skills-repo/skills/backend", paths)
+
 
 if __name__ == "__main__":
     unittest.main()

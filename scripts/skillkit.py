@@ -2217,6 +2217,151 @@ def cmd_init(ctx):
         })
 
 
+def _repo_skill_parent_dirs(repo, skills=None):
+    """Return unique parent directories that directly contain skill folders inside `repo/skills`."""
+    repo = Path(repo).resolve()
+    skills_root = repo / "skills"
+    dirs = {}
+    if skills_root.is_dir():
+        dirs[_norm_path(skills_root)] = skills_root
+    if skills is None:
+        skills = repo_skills(repo)
+    for sk in skills:
+        parent = Path(sk["path"]).resolve().parent
+        if path_within(parent, skills_root):
+            dirs[_norm_path(parent)] = parent
+    return [dirs[k] for k in sorted(dirs)]
+
+
+def _expand_manifest_path(raw_path, home):
+    s = str(raw_path or "").strip()
+    if not s:
+        return None
+    if s == "~":
+        return Path(home)
+    if s.startswith("~/") or s.startswith("~\\"):
+        return Path(home) / s[2:]
+    return Path(s)
+
+
+def _format_manifest_path(path, home, env="local"):
+    p = Path(path).resolve()
+    h = Path(home).resolve()
+    if path_within(p, h):
+        rel = str(p.relative_to(h)).replace("\\", "/")
+        return "~/" + rel if rel else "~"
+    if env == "windows" and is_wsl():
+        wp = to_win_path(p)
+        if wp:
+            return wp
+    return str(p)
+
+
+def sync_antigravity_manifest(ctx, repo, targets=None, apply=True, remove_repo=False):
+    """Keep Antigravity's ~/.gemini/config/skills.json in sync with `repo/skills`.
+
+    Antigravity on Windows skips NTFS directory junctions when scanning
+    ~/.gemini/config/skills/, so registering the real skills-repo directories
+    in ~/.gemini/config/skills.json guarantees zero-copy discovery across all
+    platforms while preserving user-defined entries.
+
+    Returns a list of result dicts (one per detected Antigravity config root).
+    """
+    if not repo:
+        return []
+    repo = Path(repo).resolve()
+    if targets is None:
+        targets = ctx.enabled_targets(create=False)
+
+    # Identify every environment that has an active Antigravity ~/.gemini/config root
+    env_homes = ctx.env_homes(include_windows=any(tr["env"] == "windows" for tr in targets))
+    ag_envs = []
+    seen_manifests = set()
+    for tr in targets:
+        if tr["target"]["id"] != "antigravity":
+            continue
+        env = tr["env"]
+        home = env_homes.get(env)
+        if not home:
+            continue
+        cfg_dir = Path(home) / ".gemini" / "config"
+        if not cfg_dir.is_dir():
+            continue
+        manifest = cfg_dir / "skills.json"
+        mkey = _norm_path(manifest)
+        if mkey not in seen_manifests:
+            seen_manifests.add(mkey)
+            ag_envs.append((env, Path(home), manifest))
+
+    if not ag_envs:
+        return []
+
+    skills_root = (repo / "skills").resolve()
+    desired_dirs = [] if remove_repo else _repo_skill_parent_dirs(repo)
+    results = []
+
+    for env, home, manifest in ag_envs:
+        data = {}
+        invalid_json = False
+        if manifest.is_file():
+            try:
+                loaded = json.loads(manifest.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+                else:
+                    invalid_json = True
+            except (OSError, ValueError):
+                invalid_json = True
+
+        if invalid_json:
+            results.append({"manifest": str(manifest), "status": "invalid_json", "missing": []})
+            continue
+
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            raw_entries = []
+
+        # Partition existing entries into user-managed vs pointing inside this repo
+        kept_entries = []
+        existing_repo_norms = set()
+        for item in raw_entries:
+            raw_p = item.get("path") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+            exp = _expand_manifest_path(raw_p, home) if raw_p else None
+            if exp and path_within(exp, skills_root):
+                existing_repo_norms.add(_norm_path(exp))
+                if not remove_repo:
+                    # Keep if still one of the desired skill parent dirs
+                    if any(_norm_path(d) == _norm_path(exp) for d in desired_dirs):
+                        kept_entries.append(item)
+            else:
+                kept_entries.append(item)
+
+        missing = []
+        new_entries = list(kept_entries)
+        for d in desired_dirs:
+            dnorm = _norm_path(d)
+            if dnorm not in existing_repo_norms:
+                formatted = _format_manifest_path(d, home, env=env)
+                missing.append(formatted)
+                new_entries.append({"path": formatted})
+
+        changed = (new_entries != raw_entries) or (not manifest.is_file() and bool(new_entries))
+        if apply and changed:
+            if new_entries or manifest.is_file():
+                out_data = dict(data)
+                out_data["entries"] = new_entries
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text(json.dumps(out_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        results.append({
+            "manifest": str(manifest),
+            "status": "updated" if (apply and changed) else ("missing" if missing else "ok"),
+            "missing": missing,
+            "changed": changed,
+        })
+    return results
+
+
 def link_all(ctx, skills, targets, mode_override=None, skip_paths=None):
     """Create links for `skills` into `targets`, merging state by normalized link path."""
     created = errs = 0
@@ -2268,6 +2413,7 @@ def link_all(ctx, skills, targets, mode_override=None, skip_paths=None):
                 errs += 1
     ctx.state["links"] = sorted(existing_state.values(), key=lambda x: (x.get("name", ""), x.get("path", "")))
     ctx.save_state()
+    sync_antigravity_manifest(ctx, ctx.repo, targets=targets, apply=True)
     return created, errs
 
 
@@ -2335,6 +2481,8 @@ def cmd_unlink(ctx):
             actions.append({"name": entry["name"], "path": str(link), "status": "failed"})
     if ctx.apply:
         ctx.save_state()
+        if ctx.args.all:
+            sync_antigravity_manifest(ctx, repo, apply=True, remove_repo=True)
         ctx.log("removed %d link(s)" % removed)
     else:
         ctx.log("\nDry-run complete. Re-run with --apply.")
@@ -2490,6 +2638,19 @@ def _run_doctor_checks(ctx, repo):
                 msg = "stale link %s (expected -> %s)" % (link, sk["path"])
                 if msg not in problems:
                     problems.append(msg)
+
+    # 3b. Antigravity skills.json manifest (required on Windows because Antigravity skips NTFS junctions)
+    for res in sync_antigravity_manifest(ctx, repo, targets=targets, apply=False):
+        if res["status"] == "invalid_json":
+            warnings.append("invalid JSON in %s (cannot register skills-repo for Antigravity)" % res["manifest"])
+        elif res["missing"]:
+            msg = "Antigravity manifest %s missing %s (Antigravity skips Windows NTFS junctions; run 'skillkit doctor --fix --apply')" % (
+                res["manifest"], ", ".join(res["missing"])
+            )
+            if os.name == "nt":
+                problems.append(msg)
+            else:
+                warnings.append(msg)
 
     # 4. foreign / unmanaged skills inside agent dirs
     for tr in targets:
